@@ -10,7 +10,8 @@
 //                 rows to fix (with a download of just those rows), then folded lists:
 //                 added / updated (fields filled) / skipped.
 // People already in the CRM (same email, phone or LinkedIn) are never added twice:
-// only their empty fields are filled. Status, owner, notes and calls never change.
+// only their empty fields are filled and a new note is added to their thread.
+// Status, owner, earlier notes and calls never change.
 // Below the wizard: the import history (who, when, file, source, counts).
 
 import { useCallback, useEffect, useState } from 'react';
@@ -30,9 +31,11 @@ const REPORT_ROWS_SHOWN = 200;
 const PREVIEW_DELAY_MS = 400;
 
 // Columns of the CRM preview table, in field order. A full name shows as first + last.
-function previewColumns(mapping) {
+// A call sheet's phone cell can also fill Second phone and Email, so the rows count too.
+function previewColumns(mapping, rows) {
   const used = new Set(Object.values(mapping).filter(Boolean));
   if (used.has('full_name')) { used.add('first_name'); used.add('last_name'); }
+  rows.forEach((row) => Object.keys(row).forEach((key) => used.add(key)));
   return IMPORT_FIELDS.map(([key]) => key).filter((key) => key !== 'full_name' && used.has(key));
 }
 
@@ -98,7 +101,8 @@ function ChooseFile({ onPreview }) {
       <h2>Choose a file</h2>
       <p className="muted">
         An .xlsx or .csv file with one lead per row and column names in the first row
-        (max 5 MB, 5,000 rows). Apollo exports map automatically.
+        (max 5 MB, 5,000 rows). Apollo exports and call sheets (name, phone, website, note) map
+        automatically.
       </p>
       <label className={buttonClass({ className: 'file-pick' })}>
         {loading ? <span className="btn-spinner" aria-hidden="true" /> : <Icon name="fileUp" />}
@@ -147,7 +151,7 @@ function MapColumns({ file, preview, me, onDone, onCancel }) {
 
   const effectiveAssign = assignTo || me?.uuid || 'unassigned';
   const hasContact = Object.values(mapping).some((f) => CONTACT_FIELDS.includes(f));
-  const columns = previewColumns(mapping);
+  const columns = previewColumns(mapping, mappedRows);
 
   const setField = (header, field) => setMapping({ ...mapping, [header]: field || null });
 
@@ -291,7 +295,8 @@ function MapColumns({ file, preview, me, onDone, onCancel }) {
         )}
         <p className="muted">
           Rows with no email, phone or LinkedIn URL are skipped. People already in the CRM only
-          get their empty fields filled; their status, owner, notes and calls never change.
+          get their empty fields filled and new notes added; their status, owner, earlier notes and
+          calls never change.
         </p>
         {!hasContact && <div className="error">Map at least one column to Email, Phone or LinkedIn URL.</div>}
         {error && <div className="error">{error}</div>}

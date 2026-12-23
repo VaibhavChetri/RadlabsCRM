@@ -96,6 +96,7 @@ export const IMPORT_FIELDS = [
   ['company_size', 'Company size'],
   ['city', 'City'],
   ['country', 'Country'],
+  ['notes', 'Notes'],
 ];
 export const IMPORT_FIELD_LABELS = Object.fromEntries(IMPORT_FIELDS);
 

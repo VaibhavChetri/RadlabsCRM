@@ -17,6 +17,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from functools import cached_property
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
@@ -25,18 +26,21 @@ from sqlalchemy.orm import Session
 
 import lead_service
 from lead_matcher import LeadIndex, email_key, fields_to_fill, has_contact, phone_key
-from models import Import, ImportPreset, Lead, User
+from models import Import, ImportPreset, Lead, LeadNote, User
 
 # CRM fields a file column can be mapped to. `full_name` is split into
-# first and last name ("Ravi Kumar" -> Ravi / Kumar).
+# first and last name ("Ravi Kumar" -> Ravi / Kumar). `notes` is not a lead
+# column: it becomes an entry in the lead's notes thread.
 FIELDS = (
     "full_name", "first_name", "last_name", "job_title", "email", "phone", "phone_2",
     "linkedin_url", "company", "website", "industry", "company_size", "city", "country",
+    "notes",
 )
 CONTACT_FIELDS = ("email", "phone", "linkedin_url")
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 5000
+MAX_NAME_CHARS = 100  # leads.first_name
 
 
 class ImportRefused(ValueError):
@@ -96,8 +100,20 @@ SYNONYMS = {
                      "number of employees", "headcount", "size", "team size"],
     "city": ["city", "town"],
     "country": ["country"],
+    "notes": ["note", "notes", "my notes", "call notes"],
 }
 _FIELD_FOR_SYNONYM = {name: f for f, names in SYNONYMS.items() for name in names}
+
+# A call sheet is the team's daily calling list: one firm per row and exactly these
+# four columns, in any order. Its "Name" is a firm, not a person.
+CALL_SHEET = "Call sheet"
+_CALL_SHEET_FIELDS = {
+    **{name: "company" for name in ["name", *SYNONYMS["company"]]},
+    **{name: "phone" for name in ["number", *SYNONYMS["phone"]]},
+    **{name: "website" for name in SYNONYMS["website"]},
+    **{name: "notes" for name in SYNONYMS["notes"]},
+}
+REPORT_COLUMNS = ("Row", "Result", "Reason")  # what report_workbook puts first
 
 
 def seed_builtin_presets(db: Session) -> None:
@@ -116,6 +132,21 @@ def _norm(header: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", header.lower()).split())
 
 
+def call_sheet_mapping(headers: list[str]) -> dict | None:
+    """The mapping of a call sheet, or None when the file is something else."""
+    mapping = {}
+    for header in headers:
+        if header in REPORT_COLUMNS:  # a "rows to fix" download, uploaded again
+            mapping[header] = None
+            continue
+        target = _CALL_SHEET_FIELDS.get(_norm(header))
+        if target is None or target in mapping.values():
+            return None
+        mapping[header] = target
+    found = set(mapping.values()) - {None}
+    return mapping if found == set(_CALL_SHEET_FIELDS.values()) else None
+
+
 def suggest_mapping(headers: list[str], presets: list[ImportPreset]) -> tuple[dict, str | None]:
     """A CRM field (or None = skip) for every header, and the preset used, if any.
     The preset sharing the most headers with the file wins."""
@@ -125,6 +156,9 @@ def suggest_mapping(headers: list[str], presets: list[ImportPreset]) -> tuple[di
         overlap = len(file_headers & {_norm(h) for h in preset.mapping})
         if overlap >= MIN_PRESET_OVERLAP and overlap > best_overlap:
             best, best_overlap = preset, overlap
+    call_sheet = call_sheet_mapping(headers)
+    if call_sheet and best_overlap < len(file_headers):  # a preset for this exact file wins
+        return call_sheet, CALL_SHEET
     known = {_norm(h): f for h, f in best.mapping.items()} if best else {}
 
     mapping = {h: known.get(_norm(h)) for h in headers}
@@ -148,6 +182,10 @@ class FileData:
     headers: list[str]
     rows: list[tuple[int, list[str]]]  # (row number in the file, cell texts)
 
+    @cached_property
+    def is_call_sheet(self) -> bool:
+        return call_sheet_mapping(self.headers) is not None
+
 
 @dataclass
 class RowResult:
@@ -161,8 +199,9 @@ class RowResult:
 
 @dataclass
 class ImportPlan:
-    creates: list[tuple[int, dict]] = field(default_factory=list)  # (row, fields)
-    updates: dict[int, tuple[int, dict]] = field(default_factory=dict)  # lead id -> (row, fills)
+    creates: list[tuple[int, dict, list[str]]] = field(default_factory=list)  # (row, fields, notes)
+    # lead id -> (row, fills, new notes)
+    updates: dict[int, tuple[int, dict, list[str]]] = field(default_factory=dict)
     results: list[RowResult] = field(default_factory=list)
 
 
@@ -263,9 +302,42 @@ def clean(fields: dict) -> dict:
     return {name: value for name, value in fields.items() if value}
 
 
+_NUMBER = re.compile(r"\+?\d[\d .\u00a0-]{5,}\d")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def split_phone_cell(fields: dict) -> dict:
+    """A call sheet's phone cell can hold several numbers, labels or an email:
+    "+91 90000 00001 (Pune) / 0161-4600002". The first two numbers go to phone and
+    phone_2. If the cell says more than that, its full text is kept in the note."""
+    cell = fields.get("phone", "")
+    numbers = [n for n in _NUMBER.findall(cell) if phone_key(n)]
+    fields = {**fields, **dict(zip(("phone", "phone_2"), numbers))}
+    email = _EMAIL.search(cell)
+    if email:
+        fields.setdefault("email", email.group())
+    rest = cell
+    for number in numbers[:2]:
+        rest = rest.replace(number, "", 1)
+    if re.search(r"\w", rest):
+        fields["notes"] = "\n\n".join(
+            filter(None, [fields.get("notes"), f"Phone in the file: {cell}"]))
+    return fields
+
+
+def row_fields(data: FileData, cells: list[str], mapping: dict) -> dict:
+    """One file row as clean CRM fields (`notes` included)."""
+    fields = map_row(data.headers, cells, mapping)
+    if data.is_call_sheet:
+        fields = split_phone_cell(fields)
+        if "." not in fields.get("website", ""):  # "No website"
+            fields.pop("website", None)
+    return clean(fields)
+
+
 def preview_rows(data: FileData, mapping: dict, limit: int) -> list[dict]:
     """The first rows as they will look in the CRM (mapped and cleaned)."""
-    return [clean(map_row(data.headers, cells, mapping)) for _, cells in data.rows[:limit]]
+    return [row_fields(data, cells, mapping) for _, cells in data.rows[:limit]]
 
 
 @dataclass
@@ -274,6 +346,16 @@ class _Entry:
     row: int
     fields: dict
     lead_id: int | None  # existing lead it matches, or None = new lead
+    notes: list[str]
+
+
+_FIRM_SUFFIXES = {"and", "associates", "co", "company", "llp", "ltd", "limited", "private", "pvt"}
+
+
+def _firm_key(company: str) -> str:
+    """"Acme & Co." and "ACME AND COMPANY" are the same firm."""
+    words = _norm(company).split()
+    return " ".join(w for w in words if w not in _FIRM_SUFFIXES) or " ".join(words)
 
 
 def build_plan(db: Session, data: FileData, mapping: dict) -> ImportPlan:
@@ -285,12 +367,36 @@ def build_plan(db: Session, data: FileData, mapping: dict) -> ImportPlan:
     outcome: dict[int, RowResult] = {}  # rows decided now; entry rows decided at the end
     names: dict[int, str] = {}
 
+    def other_firm(phone: str | None, company: str) -> str | None:
+        """The firm that already has this number, when it is not `company`."""
+        found, lead_id = in_file.find({"phone": phone}), crm.find({"phone": phone})
+        if found is not None:
+            holder = entries[found].fields.get("company")
+        else:
+            holder = db.get(Lead, lead_id).company if lead_id is not None else None
+        return holder if holder and _firm_key(holder) != _firm_key(company) else None
+
+
     for number, cells in data.rows:
-        fields = clean(map_row(data.headers, cells, mapping))
+        fields = row_fields(data, cells, mapping)
+        note = fields.pop("notes", None)
+        notes = [note] if note else []
         names[number] = " ".join(filter(None, [fields.get("first_name"), fields.get("last_name")]))
+        if data.is_call_sheet and not names[number]:
+            names[number] = fields.get("company", "")
         if not has_contact(fields):
             outcome[number] = RowResult(number, "skipped", "no contact info")
             continue
+        if data.is_call_sheet and fields.get("company"):
+            # Two firms can publish the same number. They are two leads, so this
+            # one goes by its other number; with no other number the user decides.
+            holder = other_firm(fields.get("phone"), fields["company"])
+            if holder:
+                if not fields.get("phone_2") or other_firm(fields["phone_2"], fields["company"]):
+                    outcome[number] = RowResult(
+                        number, "skipped", f"shares its number with {holder}")
+                    continue
+                fields["phone"], fields["phone_2"] = fields["phone_2"], fields["phone"]
         lead_id = None
         found = in_file.find(fields)
         if found is None:
@@ -300,22 +406,27 @@ def build_plan(db: Session, data: FileData, mapping: dict) -> ImportPlan:
             entry = entries[found]
             for name, value in fields.items():
                 entry.fields.setdefault(name, value)  # first row wins, later rows fill blanks
+            entry.notes += [n for n in notes if n not in entry.notes]
             in_file.add(found, fields)
             outcome[number] = RowResult(
                 number, "skipped", f"duplicate of row {entry.row} in this file (merged)")
             continue
-        entries.append(_Entry(row=number, fields=fields, lead_id=lead_id))
+        entries.append(_Entry(row=number, fields=fields, lead_id=lead_id, notes=notes))
         in_file.add(len(entries) - 1, fields)
         if lead_id is not None:
             entry_for_lead[lead_id] = len(entries) - 1
 
     plan = ImportPlan()
     for entry in entries:
+        if (data.is_call_sheet and entry.lead_id is None and not entry.fields.get("last_name")
+                and entry.fields.get("company")):
+            # A lead needs a name; a call sheet only knows the firm.
+            entry.fields.setdefault("first_name", entry.fields["company"][:MAX_NAME_CHARS])
         if entry.lead_id is None and not (entry.fields.get("first_name")
                                           or entry.fields.get("last_name")):
             outcome[entry.row] = RowResult(entry.row, "skipped", "no name")
         elif entry.lead_id is None:
-            plan.creates.append((entry.row, entry.fields))
+            plan.creates.append((entry.row, entry.fields, entry.notes))
             outcome[entry.row] = RowResult(entry.row, "added")
         else:
             _plan_update(db, plan, entry, outcome)
@@ -328,9 +439,13 @@ def build_plan(db: Session, data: FileData, mapping: dict) -> ImportPlan:
 
 def _plan_update(db: Session, plan: ImportPlan, entry: _Entry, outcome: dict) -> None:
     fills = fields_to_fill(db.get(Lead, entry.lead_id), entry.fields)
-    if fills:
-        plan.updates[entry.lead_id] = (entry.row, fills)
-        outcome[entry.row] = RowResult(entry.row, "updated", filled=list(fills))
+    # Notes are only ever added, and the same text only once (the file uploaded again).
+    known = {body for body, in db.query(LeadNote.body).filter(LeadNote.lead_id == entry.lead_id)}
+    notes = [note for note in entry.notes if note not in known]
+    if fills or notes:
+        plan.updates[entry.lead_id] = (entry.row, fills, notes)
+        outcome[entry.row] = RowResult(entry.row, "updated",
+                                       filled=[*fills, *(["notes"] if notes else [])])
     else:
         outcome[entry.row] = RowResult(entry.row, "skipped", "already in CRM, nothing new")
 
@@ -371,14 +486,18 @@ def apply_plan(db: Session, plan: ImportPlan, data: FileData, source: str,
     record = Import(user_id=user.id, file_name=data.file_name, source=source, **counts)
     db.add(record)
     db.flush()  # gets record.id for the new leads
-    for turn, (row, fields) in enumerate(plan.creates):
+    for turn, (row, fields, notes) in enumerate(plan.creates):
         owner = owners[turn % len(owners)]
         with _row_errors(row):
-            lead_service.create_lead(db, {**fields, "source": source, "import_id": record.id},
-                                     user, owner=owner)
-    for lead_id, (row, fills) in plan.updates.items():
+            lead = lead_service.create_lead(
+                db, {**fields, "source": source, "import_id": record.id}, user, owner=owner)
+            for note in notes:
+                lead_service.add_note(db, lead, note, user)
+    for lead_id, (row, fills, notes) in plan.updates.items():
         with _row_errors(row):
-            lead_service.update_lead(db, db.get(Lead, lead_id), fills, user)
+            lead = lead_service.update_lead(db, db.get(Lead, lead_id), fills, user)
+            for note in notes:
+                lead_service.add_note(db, lead, note, user)
     return record
 
 

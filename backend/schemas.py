@@ -267,7 +267,7 @@ class ImportRowOut(BaseModel):
     reason: str = ""
     values: list[str] = []  # the row as it is in the file
     name: str = ""          # the person's name as mapped
-    filled: list[str] = []  # updated rows: the CRM fields that were empty and got filled
+    filled: list[str] = []  # updated rows: the CRM fields that got filled ("notes" = note added)
 
 
 class ImportReport(BaseModel):

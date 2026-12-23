@@ -507,3 +507,18 @@ def test_leads_can_be_filtered_to_the_ones_one_import_added(client, auth_headers
     res = client.get("/leads", params={"import": report["import_uuid"]}, headers=headers)
     assert res.status_code == 200, res.text
     assert sorted(l["first_name"] for l in res.json()["items"]) == ["Meera", "Ravi"]
+
+
+def test_a_notes_column_in_an_ordinary_file_goes_to_the_notes_thread(client, auth_headers, db):
+    headers = auth_headers()
+    csv_file = b"Name,Company,Email,Notes\nRavi Kumar,Acme,ravi@acme.com,Wants a demo\n"
+    mapping = client.post("/imports/preview", files={"file": ("x.csv", csv_file)},
+                          headers=headers).json()["mapping"]
+    assert mapping == {**SIMPLE_MAPPING, "Notes": "notes"}  # Name is still a person
+
+    _run_import(client, headers, csv_file, mapping)
+
+    ravi = db.query(Lead).one()
+    assert (ravi.first_name, ravi.last_name) == ("Ravi", "Kumar")
+    notes = client.get(f"/leads/{ravi.uuid}/notes", headers=headers).json()
+    assert [n["body"] for n in notes] == ["Wants a demo"]
